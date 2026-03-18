@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AR Physics - Gentle Push</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/cannon.js/0.6.2/cannon.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; }
+        #bgVideo { position: absolute; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); z-index: 1; }
+        canvas { position: absolute; top: 0; left: 0; z-index: 2; }
+    </style>
+</head>
+<body>
+    <video id="bgVideo" autoplay playsinline></video>
+
+    <script>
+        const videoElement = document.getElementById('bgVideo');
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        // 物理世界
+        const world = new CANNON.World();
+        world.gravity.set(0, -9.8, 0);
+        world.broadphase = new CANNON.SAPBroadphase(world); // 改善碰撞偵測效能
+
+        // 地板 (透明但接收陰影)
+        const groundBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+        groundBody.quaternion.setFromAxisAngle(new CANNON.Vec3(1, 0, 0), -Math.PI / 2);
+        groundBody.position.y = -4; // 地板位置調低啲
+        world.addBody(groundBody);
+
+        const groundMesh = new THREE.Mesh(new THREE.PlaneGeometry(50, 50), new THREE.ShadowMaterial({opacity: 0.4}));
+        groundMesh.rotation.x = -Math.PI / 2;
+        groundMesh.position.y = -4;
+        groundMesh.receiveShadow = true;
+        scene.add(groundMesh);
+
+        // 方塊
+        let currentBoxSize = 1.5; // 初始大小
+        const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+        const boxMat = new THREE.MeshPhongMaterial({ color: 0x00ffff, transparent: true, opacity: 0.9 }); // 用 PhongMaterial 更好陰影
+        const boxMesh = new THREE.Mesh(boxGeo, boxMat);
+        boxMesh.castShadow = true;
+        scene.add(boxMesh);
+
+        const boxShape = new CANNON.Box(new CANNON.Vec3(0.5 * currentBoxSize, 0.5 * currentBoxSize, 0.5 * currentBoxSize));
+        const boxBody = new CANNON.Body({ mass: 2, shape: boxShape });
+        boxBody.position.set(0, 0, -2); // 預設放喺稍微後方
+        world.addBody(boxBody);
+
+        camera.position.z = 8;
+
+        const light = new THREE.DirectionalLight(0xffffff, 1); // 方向光
+        light.position.set(5, 5, 5);
+        light.castShadow = true;
+        light.shadow.mapSize.width = 1024;
+        light.shadow.mapSize.height = 1024;
+        light.shadow.camera.near = 0.5;
+        light.shadow.camera.far = 50;
+        light.shadow.camera.left = -10;
+        light.shadow.camera.right = 10;
+        light.shadow.camera.top = 10;
+        light.shadow.camera.bottom = -10;
+        scene.add(light);
+        scene.add(new THREE.AmbientLight(0x404040)); // 環境光
+
+        // 手勢邏輯變數
+        let handTrackingData = {}; // 儲存左右手嘅數據
+        let grabThreshold = 0.05; // 捏合閾值
+        let pushForceFactor = 50; // 推力大小
+        let minScale = 0.1; // 方塊最細佔螢幕 10%
+
+        const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+        hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.8 });
+
+        hands.onResults((results) => {
+            handTrackingData = { left: null, right: null }; // 重設
+            if (results.multiHandedness && results.multiHandLandmarks) {
+                results.multiHandedness.forEach((hand, index) => {
+                    const label = hand.label.toLowerCase(); // 'left' or 'right'
+                    const landmarks = results.multiHandLandmarks[index];
+                    
+                    // 轉換 MediaPipe 座標到 Three.js 空間
+                    const mappedPalmPos = new CANNON.Vec3(
+                        (0.5 - landmarks[0].x) * 15,  // 調整乘數以匹配場景大小
+                        (0.5 - landmarks[0].y) * 15,
+                        (landmarks[0].z * 10) - 5     // Z軸映射，讓手可以「前後」
+                    );
+
+                    handTrackingData[label] = {
+                        landmarks: landmarks,
+                        mappedPalmPos: mappedPalmPos,
+                        isPinching: Math.hypot(landmarks[4].x - landmarks[8].x, landmarks[4].y - landmarks[8].y) < grabThreshold,
+                        prevPosition: handTrackingData[label] ? handTrackingData[label].mappedPalmPos : mappedPalmPos // 用於計算速度
+                    };
+                });
+            }
+        });
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({ image: videoElement }); },
+            width: 1280, height: 720
+        });
+        cameraUtils.start();
+
+        // 動畫循環
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 處理雙手互動 (放大縮細)
+            if (handTrackingData.left && handTrackingData.right && handTrackingData.left.isPinching && handTrackingData.right.isPinching) {
+                const leftIndex = handTrackingData.left.landmarks[8];
+                const rightIndex = handTrackingData.right.landmarks[8];
+                const dist = Math.hypot(leftIndex.x - rightIndex.x, leftIndex.y - rightIndex.y);
+                
+                const targetScale = Math.max(minScale, dist * 10); // 調整 10 嘅數值
+                boxMesh.scale.set(targetScale, targetScale, targetScale);
+
+                // 更新物理形狀
+                boxBody.shapes[0].halfExtents.set(targetScale/2, targetScale/2, targetScale/2);
+                boxBody.updateBoundingRadius();
+                
+            } else if (handTrackingData.left && handTrackingData.left.isPinching) { // 單手抓取移動
+                boxBody.position.copy(handTrackingData.left.mappedPalmPos);
+                boxBody.velocity.set(0,0,0); // 停止物理運動
+                boxBody.angularVelocity.set(0,0,0);
+            } else if (handTrackingData.right && handTrackingData.right.isPinching) { // 單手抓取移動
+                boxBody.position.copy(handTrackingData.right.mappedPalmPos);
+                boxBody.velocity.set(0,0,0); // 停止物理運動
+                boxBody.angularVelocity.set(0,0,0);
+            }
+            
+            // 處理輕推撥動
+            ['left', 'right'].forEach(handKey => {
+                const hand = handTrackingData[handKey];
+                if (hand && !hand.isPinching) { // 如果冇揸住嘢
+                    const currentPos = hand.mappedPalmPos;
+                    const prevPos = hand.prevPosition;
+
+                    if (prevPos) {
+                        const velocity = currentPos.vsub(prevPos); // 計算速度向量
+                        const distanceToBox = boxBody.position.vsub(currentPos).length(); // 手同方塊距離
+
+                        if (distanceToBox < 2 && velocity.length() > 0.1) { // 如果手好近方塊，而且手郁得快
+                            boxBody.applyImpulse(velocity.scale(pushForceFactor), currentPos);
+                        }
+                    }
+                    hand.prevPosition = currentPos; // 更新上一個位置
+                }
+            });
+
+            world.step(1/60);
+            boxMesh.position.copy(boxBody.position);
+            boxMesh.quaternion.copy(boxBody.quaternion);
+            
+            // 限制唔好跌出畫面底
+            if (boxBody.position.y < groundBody.position.y + (boxMesh.scale.y / 2)) {
+                boxBody.position.y = groundBody.position.y + (boxMesh.scale.y / 2);
+                boxBody.velocity.y *= -0.3; // 輕微彈地
+                boxBody.angularVelocity.x *= 0.5; // 減少旋轉
+                boxBody.angularVelocity.z *= 0.5;
+            }
+
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
